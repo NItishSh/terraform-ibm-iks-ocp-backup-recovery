@@ -4,27 +4,29 @@
 
 output "source_registration_id" {
   description = "ID of the registered Kubernetes source."
-  value       = try(ibm_backup_recovery_source_registration.source_registration.id, null)
+  value       = try(ibm_backup_recovery_source_registration.source_registration[0].id, null)
 }
 
 output "brs_instance_crn" {
   description = "CRN of the Backup & Recovery Service instance"
-  value       = module.backup_recovery_instance.brs_instance_crn
+  value       = var.brs_instance_crn
 }
 
 output "brs_instance_guid" {
   description = "GUID of the Backup & Recovery Service instance"
-  value       = local.brs_instance_guid
+  value       = var.brs_instance_guid
 }
 
 output "brs_tenant_id" {
   description = "Tenant ID of the Backup & Recovery Service instance"
-  value       = local.brs_tenant_id
+  value       = var.brs_tenant_id
+  sensitive   = true
 }
 
 output "connection_id" {
   description = "ID of the data source connection to the Backup & Recovery Service instance"
-  value       = local.connection_id
+  value       = var.brs_connection_id
+  sensitive   = true
 }
 
 output "protection_group_ids" {
@@ -32,9 +34,20 @@ output "protection_group_ids" {
   value       = { for k, v in ibm_backup_recovery_protection_group.protection_group : k => v.id }
 }
 
+output "auto_protect_pg_id" {
+  description = "ID of the auto-protect protection group created by BRS when enable_auto_protect=true. Null when auto-protect is not enabled or the registration has not yet propagated."
+  # Two paths to the same ID — top-level attribute auto_protection_group_id
+  # is more reliable at plan time; the nested path is the canonical reference.
+  # coalesce picks whichever is non-null first.
+  value = try(coalesce(
+    ibm_backup_recovery_source_registration.source_registration[0].auto_protection_group_id,
+    ibm_backup_recovery_source_registration.source_registration[0].kubernetes_params[0].auto_protect_config[0].protection_group_id,
+  ), null)
+}
+
 output "protection_sources" {
   description = "List of protection sources."
-  value       = data.ibm_backup_recovery_protection_sources.sources
+  value       = try(data.ibm_backup_recovery_protection_sources.sources[0], null)
 }
 
 output "recovery_ids" {
@@ -78,10 +91,16 @@ output "backup_runs_summary" {
 
 output "brs_instance_url" {
   description = "Endpoint URL for the BRS instance, derived from the IBM Cloud resource extensions. Correct for both staging and production environments."
-  value       = "https://${local.backup_recovery_instance_url}"
+  value       = local.backup_recovery_instance_url != null ? "https://${local.backup_recovery_instance_url}" : null
 }
 
 output "brs_tags" {
   description = "BRS tags that should be added to the cluster to prevent tag drift. Include these in your cluster's tags input."
-  value       = ["brs-region:${local.brs_instance_region}", "brs-guid:${local.brs_instance_guid}"]
+  value       = local.brs_instance_region != null && var.brs_instance_guid != null ? ["brs-region:${local.brs_instance_region}", "brs-guid:${var.brs_instance_guid}"] : []
+}
+
+output "brsagent_token" {
+  description = "The brsagent service account token. Pass this to a second module invocation with execution_stage='brs_management' as var.brsagent_token so the source registration can authenticate with the cluster using the correct SA token."
+  value       = try(kubernetes_secret_v1.brsagent_token[0].data["token"], null)
+  sensitive   = true
 }

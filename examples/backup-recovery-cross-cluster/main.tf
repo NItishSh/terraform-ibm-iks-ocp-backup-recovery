@@ -1,35 +1,99 @@
 ##############################################################################
-# Cross-Cluster Backup and Recovery Example
+# backup-recovery-cross-cluster example
 #
-# This example demonstrates:
-# 1. Single shared BRS instance for both source and target clusters
-# 2. Backup from source cluster
-# 3. Automatic recovery to target cluster in one terraform apply
-# 4. Both same-cluster and cross-cluster recovery modes
+# Demonstrates BRS VPE connectivity for two clusters within the SAME IBM Cloud
+# account — a source cluster that is backed up and a target cluster that
+# receives cross-cluster recoveries.
+#
+# Both clusters live in the same account but in separate VPCs so that each
+# gets its own VPE Gateway bound to the BRS instance.
+#
+#   SOURCE cluster  (ibm / ibm.source_cluster = ibm)
+#     - IKS VPC cluster  (created or existing)
+#     - VPC + subnet + public gateway  (created when source_cluster_name_id = null)
+#     - VPE Gateway bound to source VPC  (create_source_cluster_brs_vpe_gateway = true)
+#
+#   TARGET cluster  (ibm / ibm.source_cluster = ibm)
+#     - IKS VPC cluster  (created or existing)
+#     - VPC + subnet + public gateway  (created when target_cluster_name_id = null)
+#     - VPE Gateway bound to target VPC  (create_source_cluster_brs_vpe_gateway = true)
+#
+# The BRS instance is created once (by module.brs_instance) and shared between
+# module.source_backup_recovery and module.target_backup_recovery.
+# Each cluster gets its own data-source connection (module.brs_target_connection).
+#
+# Apply order (enforced by the module's internal dependency graph)
+# -----------------------------------------------------------------------
+# Track A: BRS instance → source connection → source registration token
+# Track B: source VPC → source cluster
+# Gate: source VPEG live + source cluster ready → DSC Helm → source registration
+#
+# Track C: target VPC → target cluster
+# Gate: target VPEG live + target cluster ready → target DSC Helm → target registration
+# Gate: target registration complete → backup polling → cross-cluster recovery
+#
+# After apply, exec into the DSC pod on each cluster and run:
+#   getent hosts <brs_private_hostname>
+# The result should resolve to the VPEG reserved IP, confirming that
+# DSC→BRS traffic routes through the IBM private backbone.
 ##############################################################################
 
 locals {
+  # When an existing BRS CRN is provided, derive its region from field [5] of the CRN
+  # (e.g. "crn:v1:bluemix:public:backup-recovery:au-syd:...") so the registry module's
+  # region/CRN validation always passes regardless of what var.region is set to.
+  brs_region = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? element(split(":", var.existing_brs_instance_crn), 5) : var.region
+
   source_cluster_id = var.source_cluster_name_id != null ? var.source_cluster_name_id : ibm_container_vpc_cluster.source_cluster[0].id
   target_cluster_id = var.target_cluster_name_id != null ? var.target_cluster_name_id : ibm_container_vpc_cluster.target_cluster[0].id
+
+  # VPC ID and subnet list for the source VPE Gateway.
+  # Supplied explicitly so plan-time values are known when the cluster is
+  # created in the same apply (worker-pool auto-discovery only works post-apply).
+  source_vpc_id = ibm_is_vpc.source_vpc[0].id
+  source_vpc_subnets = [
+    {
+      name = ibm_is_subnet.source_subnet[0].name
+      id   = ibm_is_subnet.source_subnet[0].id
+      zone = ibm_is_subnet.source_subnet[0].zone
+    }
+  ]
+
+  # VPC ID and subnet list for the target VPE Gateway.
+  target_vpc_id = ibm_is_vpc.target_vpc[0].id
+  target_vpc_subnets = [
+    {
+      name = ibm_is_subnet.target_subnet[0].name
+      id   = ibm_is_subnet.target_subnet[0].id
+      zone = ibm_is_subnet.target_subnet[0].zone
+    }
+  ]
+
+  # Namespace created on the source cluster for the test workload.
+  source_namespace = kubernetes_namespace_v1.source_app.metadata[0].name
+
+  # Snapshot metadata written by wait_for_source_backup; null when recovery is disabled.
+  snapshot_data = var.enable_recovery ? jsondecode(data.local_file.snapshot_info[0].content) : null
 }
 
 ##############################################################################
-# Resource Group
+# Resource Group (single group — same account)
 ##############################################################################
 
 module "resource_group" {
   source                       = "terraform-ibm-modules/resource-group/ibm"
-  version                      = "1.6.0"
+  version                      = "1.6.1"
   resource_group_name          = var.resource_group == null ? "${var.prefix}-resource-group" : null
   existing_resource_group_name = var.resource_group
 }
 
 ##############################################################################
-# VPC Infrastructure for Source Cluster
+# Source VPC + subnet + gateway  (created when source_cluster_name_id = null)
 ##############################################################################
 
 resource "ibm_is_vpc" "source_vpc" {
-  count                     = var.source_cluster_name_id == null ? 1 : 0
+  count = var.source_cluster_name_id == null ? 1 : 0
+
   name                      = "${var.prefix}-source-vpc"
   resource_group            = module.resource_group.resource_group_id
   address_prefix_management = "auto"
@@ -37,7 +101,8 @@ resource "ibm_is_vpc" "source_vpc" {
 }
 
 resource "ibm_is_public_gateway" "source_gateway" {
-  count          = var.source_cluster_name_id == null ? 1 : 0
+  count = var.source_cluster_name_id == null ? 1 : 0
+
   name           = "${var.prefix}-source-gateway"
   vpc            = ibm_is_vpc.source_vpc[0].id
   resource_group = module.resource_group.resource_group_id
@@ -45,7 +110,8 @@ resource "ibm_is_public_gateway" "source_gateway" {
 }
 
 resource "ibm_is_subnet" "source_subnet" {
-  count                    = var.source_cluster_name_id == null ? 1 : 0
+  count = var.source_cluster_name_id == null ? 1 : 0
+
   name                     = "${var.prefix}-source-subnet"
   vpc                      = ibm_is_vpc.source_vpc[0].id
   resource_group           = module.resource_group.resource_group_id
@@ -55,11 +121,12 @@ resource "ibm_is_subnet" "source_subnet" {
 }
 
 ##############################################################################
-# VPC Infrastructure for Target Cluster
+# Target VPC + subnet + gateway  (created when target_cluster_name_id = null)
 ##############################################################################
 
 resource "ibm_is_vpc" "target_vpc" {
-  count                     = var.target_cluster_name_id == null ? 1 : 0
+  count = var.target_cluster_name_id == null ? 1 : 0
+
   name                      = "${var.prefix}-target-vpc"
   resource_group            = module.resource_group.resource_group_id
   address_prefix_management = "auto"
@@ -67,7 +134,8 @@ resource "ibm_is_vpc" "target_vpc" {
 }
 
 resource "ibm_is_public_gateway" "target_gateway" {
-  count          = var.target_cluster_name_id == null ? 1 : 0
+  count = var.target_cluster_name_id == null ? 1 : 0
+
   name           = "${var.prefix}-target-gateway"
   vpc            = ibm_is_vpc.target_vpc[0].id
   resource_group = module.resource_group.resource_group_id
@@ -75,7 +143,8 @@ resource "ibm_is_public_gateway" "target_gateway" {
 }
 
 resource "ibm_is_subnet" "target_subnet" {
-  count                    = var.target_cluster_name_id == null ? 1 : 0
+  count = var.target_cluster_name_id == null ? 1 : 0
+
   name                     = "${var.prefix}-target-subnet"
   vpc                      = ibm_is_vpc.target_vpc[0].id
   resource_group           = module.resource_group.resource_group_id
@@ -85,56 +154,174 @@ resource "ibm_is_subnet" "target_subnet" {
 }
 
 ##############################################################################
-# Source Kubernetes Cluster
+# Source IKS cluster  (created when source_cluster_name_id = null)
 ##############################################################################
 
 resource "ibm_container_vpc_cluster" "source_cluster" {
-  count                = var.source_cluster_name_id == null ? 1 : 0
-  name                 = "${var.prefix}-source-cluster"
-  vpc_id               = ibm_is_vpc.source_vpc[0].id
-  flavor               = "bx2.4x16"
-  force_delete_storage = true
-  resource_group_id    = module.resource_group.resource_group_id
-  worker_count         = 2
+  count = var.source_cluster_name_id == null ? 1 : 0
+
+  name                                = "${var.prefix}-source-cluster"
+  vpc_id                              = ibm_is_vpc.source_vpc[0].id
+  flavor                              = "bxf.4x16"
+  force_delete_storage                = true
+  resource_group_id                   = module.resource_group.resource_group_id
+  worker_count                        = 2
+  disable_outbound_traffic_protection = true
+  tags                                = var.resource_tags
+
   zones {
     subnet_id = ibm_is_subnet.source_subnet[0].id
     name      = "${var.region}-1"
   }
-  disable_outbound_traffic_protection = true
-  tags                                = var.resource_tags
+
   lifecycle {
     ignore_changes = [tags]
   }
 }
+
+# Install / upgrade vpc-block-csi-driver to 5.2 on the source cluster immediately
+# after it is created. Must complete before backup module runs.
+resource "ibm_container_addons" "source_cluster_addons" {
+  count      = var.source_cluster_name_id == null ? 1 : 0
+  cluster    = ibm_container_vpc_cluster.source_cluster[0].name
+  depends_on = [ibm_container_vpc_cluster.source_cluster]
+
+  addons {
+    name    = "vpc-block-csi-driver"
+    version = "5.2"
+  }
+  lifecycle {
+    # The IBM IKS API returns additional system-managed addons that are not declared
+    # here. Ignoring these fields prevents perpetual update diffs after first apply.
+    ignore_changes = [addons]
+  }
+}
+
+##############################################################################
+# Target IKS cluster  (created when target_cluster_name_id = null)
+##############################################################################
+
+resource "ibm_container_vpc_cluster" "target_cluster" {
+  count = var.target_cluster_name_id == null ? 1 : 0
+
+  name                                = "${var.prefix}-target-cluster"
+  vpc_id                              = ibm_is_vpc.target_vpc[0].id
+  flavor                              = "bxf.4x16"
+  force_delete_storage                = true
+  resource_group_id                   = module.resource_group.resource_group_id
+  worker_count                        = 2
+  disable_outbound_traffic_protection = true
+  tags                                = var.resource_tags
+
+  zones {
+    subnet_id = ibm_is_subnet.target_subnet[0].id
+    name      = "${var.region}-1"
+  }
+
+  lifecycle {
+    ignore_changes = [tags]
+  }
+}
+
+# Install / upgrade vpc-block-csi-driver to 5.2 on the target cluster immediately
+# after it is created. Must complete before recovery module runs.
+resource "ibm_container_addons" "target_cluster_addons" {
+  count      = var.target_cluster_name_id == null ? 1 : 0
+  cluster    = ibm_container_vpc_cluster.target_cluster[0].name
+  depends_on = [ibm_container_vpc_cluster.target_cluster]
+
+  addons {
+    name    = "vpc-block-csi-driver"
+    version = "5.2"
+  }
+  lifecycle {
+    # The IBM IKS API returns additional system-managed addons that are not declared
+    # here. Ignoring these fields prevents perpetual update diffs after first apply.
+    ignore_changes = [addons]
+  }
+}
+
+##############################################################################
+# Existing cluster addon upgrade (only when existing clusters are provided)
+##############################################################################
+
+# For existing source cluster: fetch current addons then upgrade vpc-block-csi-driver
+# to 5.2 while preserving all other installed addons unchanged.
+data "ibm_container_addons" "existing_source_cluster_addons" {
+  count   = var.source_cluster_name_id != null ? 1 : 0
+  cluster = var.source_cluster_name_id
+}
+
+data "ibm_container_addons" "existing_target_cluster_addons" {
+  count   = var.target_cluster_name_id != null ? 1 : 0
+  cluster = var.target_cluster_name_id
+}
+
+locals {
+  existing_source_addons_map = var.source_cluster_name_id != null ? {
+    for addon in try(data.ibm_container_addons.existing_source_cluster_addons[0].addons, []) :
+    addon.name => addon.version
+  } : {}
+  merged_source_addons = var.source_cluster_name_id != null ? merge(
+    local.existing_source_addons_map,
+    { "vpc-block-csi-driver" = "5.2" }
+  ) : {}
+
+  existing_target_addons_map = var.target_cluster_name_id != null ? {
+    for addon in try(data.ibm_container_addons.existing_target_cluster_addons[0].addons, []) :
+    addon.name => addon.version
+  } : {}
+  merged_target_addons = var.target_cluster_name_id != null ? merge(
+    local.existing_target_addons_map,
+    { "vpc-block-csi-driver" = "5.2" }
+  ) : {}
+}
+
+resource "ibm_container_addons" "existing_source_cluster_addons_upgrade" {
+  count      = var.source_cluster_name_id != null ? 1 : 0
+  cluster    = var.source_cluster_name_id
+  depends_on = [data.ibm_container_addons.existing_source_cluster_addons]
+
+  dynamic "addons" {
+    for_each = local.merged_source_addons
+    content {
+      name    = addons.key
+      version = addons.value
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [addons]
+  }
+}
+
+resource "ibm_container_addons" "existing_target_cluster_addons_upgrade" {
+  count      = var.target_cluster_name_id != null ? 1 : 0
+  cluster    = var.target_cluster_name_id
+  depends_on = [data.ibm_container_addons.existing_target_cluster_addons]
+
+  dynamic "addons" {
+    for_each = local.merged_target_addons
+    content {
+      name    = addons.key
+      version = addons.value
+    }
+  }
+
+  lifecycle {
+    ignore_changes = [addons]
+  }
+}
+
+##############################################################################
+# Cluster kubeconfigs
+##############################################################################
 
 data "ibm_container_cluster_config" "source_cluster_config" {
   cluster_name_id   = local.source_cluster_id
   resource_group_id = module.resource_group.resource_group_id
   admin             = true
   endpoint_type     = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : null
-}
-
-##############################################################################
-# Target Kubernetes Cluster
-##############################################################################
-
-resource "ibm_container_vpc_cluster" "target_cluster" {
-  count                = var.target_cluster_name_id == null ? 1 : 0
-  name                 = "${var.prefix}-target-cluster"
-  vpc_id               = ibm_is_vpc.target_vpc[0].id
-  flavor               = "bx2.4x16"
-  force_delete_storage = true
-  resource_group_id    = module.resource_group.resource_group_id
-  worker_count         = 2
-  zones {
-    subnet_id = ibm_is_subnet.target_subnet[0].id
-    name      = "${var.region}-1"
-  }
-  disable_outbound_traffic_protection = true
-  tags                                = var.resource_tags
-  lifecycle {
-    ignore_changes = [tags]
-  }
 }
 
 data "ibm_container_cluster_config" "target_cluster_config" {
@@ -144,40 +331,41 @@ data "ibm_container_cluster_config" "target_cluster_config" {
   endpoint_type     = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : null
 }
 
-# Sleep to allow RBAC sync on clusters
+# Brief pause after kubeconfig is available to let RBAC sync propagate.
+# Also waits for vpc-block-csi-driver addon upgrade on both clusters so the
+# DSC PVC provisioner is ready before the backup module starts.
 resource "time_sleep" "wait_clusters" {
   depends_on = [
     data.ibm_container_cluster_config.source_cluster_config,
-    data.ibm_container_cluster_config.target_cluster_config
+    data.ibm_container_cluster_config.target_cluster_config,
+    ibm_container_addons.source_cluster_addons,
+    ibm_container_addons.target_cluster_addons,
+    ibm_container_addons.existing_source_cluster_addons_upgrade,
+    ibm_container_addons.existing_target_cluster_addons_upgrade,
   ]
   create_duration = "60s"
 }
 
 ##############################################################################
-# Test Workload Namespace (Source Cluster)
+# Test workload on source cluster
 ##############################################################################
 
-resource "kubernetes_namespace_v1" "create_source_namespace" {
+resource "kubernetes_namespace_v1" "source_app" {
   provider = kubernetes.source
 
   metadata {
     name = "${var.prefix}-source-app"
-
     labels = {
-      backup-enabled = "true"
-      environment    = "production"
+      "backup-enabled" = "true"
+      "environment"    = "production"
     }
   }
 
   depends_on = [time_sleep.wait_clusters]
 }
 
-locals {
-  source_namespace = kubernetes_namespace_v1.create_source_namespace.metadata[0].name
-}
-
-# StatefulSet with volumeClaimTemplates for BRS-compatible recovery
-# StatefulSets automatically create unique PVCs per pod, avoiding PV binding conflicts during restore
+# StatefulSet with volumeClaimTemplates — BRS requires StatefulSet PVCs for
+# snapshot-based backups; Deployment PVCs cause restore PV-binding conflicts.
 resource "kubernetes_stateful_set_v1" "source_app" {
   #checkov:skip=CKV_K8S_8:Test workload - liveness probe not required
   #checkov:skip=CKV_K8S_9:Test workload - readiness probe not required
@@ -191,11 +379,10 @@ resource "kubernetes_stateful_set_v1" "source_app" {
   metadata {
     name      = "sample-app-with-data"
     namespace = local.source_namespace
+    labels = {
+      app = "sample-app-with-data"
+    }
   }
-
-  depends_on = [
-    kubernetes_namespace_v1.create_source_namespace
-  ]
 
   spec {
     replicas     = 1
@@ -207,9 +394,6 @@ resource "kubernetes_stateful_set_v1" "source_app" {
       }
     }
 
-    # volumeClaimTemplates - Each pod gets its own PVC automatically
-    # This is required for BRS recovery to work properly
-    # Using DELETE reclaim policy (without -retain) to allow BRS to create new PVs during restore
     volume_claim_template {
       metadata {
         name = "data-storage"
@@ -232,18 +416,15 @@ resource "kubernetes_stateful_set_v1" "source_app" {
         }
       }
       spec {
-        # Init container writes data once, then exits
         init_container {
           name    = "data-writer"
           image   = "icr.io/ext/cohesity/busybox:latest"
           command = ["sh", "-c"]
           args = [
             <<-EOT
-              echo 'Starting data generation for cross-cluster backup test...'
-              # Create a test file with data in the PVC
+              echo 'Generating cross-cluster backup test data...'
               dd if=/dev/urandom of=/data/testfile.dat bs=1M count=100
-              echo 'Data generation complete. File created at /data/testfile.dat'
-              echo "Backup test data - Timestamp: $(date)" > /data/backup-info.txt
+              echo "Backup test data - $(date)" > /data/backup-info.txt
               echo 'Init container complete'
             EOT
           ]
@@ -253,7 +434,6 @@ resource "kubernetes_stateful_set_v1" "source_app" {
           }
         }
 
-        # Main container keeps pod alive
         container {
           name    = "app"
           image   = "icr.io/ext/cohesity/busybox:latest"
@@ -276,9 +456,12 @@ resource "kubernetes_stateful_set_v1" "source_app" {
       }
     }
   }
+
+  depends_on = [kubernetes_namespace_v1.source_app]
+
+  wait_for_rollout = false
 }
 
-# Wait for workload to be ready before proceeding with backup
 resource "terraform_data" "wait_for_source_workload" {
   triggers_replace = {
     namespace   = local.source_namespace
@@ -299,174 +482,314 @@ resource "terraform_data" "wait_for_source_workload" {
 
   depends_on = [
     kubernetes_stateful_set_v1.source_app,
-    kubernetes_namespace_v1.create_source_namespace
+    kubernetes_namespace_v1.source_app,
   ]
 }
 
 ##############################################################################
-# Source Cluster: Backup & Recovery with DSC
+# BRS Instance (owned by this example — shared by source and target clusters)
+##############################################################################
+
+module "brs_instance" {
+  source  = "terraform-ibm-modules/backup-recovery/ibm"
+  version = "2.0.1"
+  providers = {
+    ibm = ibm
+  }
+
+  region                    = local.brs_region
+  resource_group_id         = module.resource_group.resource_group_id
+  ibmcloud_api_key          = var.ibmcloud_api_key
+  instance_name             = "${var.prefix}-brs-instance"
+  existing_brs_instance_crn = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? var.existing_brs_instance_crn : null
+  create_new_instance       = var.existing_brs_instance_crn == null
+  connection_name           = var.source_connection_name != null ? var.source_connection_name : "${var.prefix}-source-connection"
+  service_type              = var.service_type
+  create_new_connection     = var.brs_create_new_connection
+  resource_tags             = var.resource_tags
+  access_tags               = var.access_tags
+  endpoint_type             = "public"
+  connection_env_type       = "kIksVpc"
+  policies = [{
+    name              = "${var.prefix}-continuous-backup"
+    create_new_policy = true
+    schedule = {
+      unit = "Hours"
+      hour_schedule = {
+        frequency = 4
+      }
+    }
+    retention = {
+      unit     = "Weeks"
+      duration = 1
+    }
+  }]
+}
+
+##############################################################################
+# Target cluster BRS connection (reuses the same BRS instance)
+##############################################################################
+
+module "brs_target_connection" {
+  source  = "terraform-ibm-modules/backup-recovery/ibm"
+  version = "2.0.1"
+  providers = {
+    ibm = ibm
+  }
+
+  region                    = local.brs_region
+  resource_group_id         = module.resource_group.resource_group_id
+  ibmcloud_api_key          = var.ibmcloud_api_key
+  instance_name             = "${var.prefix}-brs-instance"
+  existing_brs_instance_crn = module.brs_instance.brs_instance_crn
+  create_new_instance       = false
+  connection_name           = var.target_connection_name != null ? var.target_connection_name : "${var.prefix}-target-connection"
+  service_type              = var.service_type
+  create_new_connection     = var.brs_create_new_connection
+  resource_tags             = var.resource_tags
+  access_tags               = var.access_tags
+  endpoint_type             = "public"
+  connection_env_type       = "kIksVpc"
+  policies                  = []
+}
+
+##############################################################################
+# Source cluster — BRS backup & recovery module
 ##############################################################################
 
 module "source_backup_recovery" {
   source = "../.."
   providers = {
+    ibm        = ibm
     helm       = helm.source
     kubernetes = kubernetes.source
   }
 
+  # ---- Cluster ----
   cluster_id                   = local.source_cluster_id
   cluster_resource_group_id    = module.resource_group.resource_group_id
   cluster_config_endpoint_type = var.cluster_config_endpoint_type
-  add_dsc_rules_to_cluster_sg  = false
   kube_type                    = "kubernetes"
+  connection_env_type          = "kIksVpc"
   ibmcloud_api_key             = var.ibmcloud_api_key
+  dsc_storage_class            = "ibmc-vpc-block-metro-5iops-tier"
+  dsc_worker_pool_zones        = 1
   enable_auto_protect          = false
 
-  # BRS instance: create new or use existing
-  existing_brs_instance_crn = var.existing_brs_instance_crn
-  brs_endpoint_type         = "public"
-  brs_instance_name         = "${var.prefix}-brs-instance"
-  brs_connection_name       = var.source_connection_name != null ? var.source_connection_name : "${var.prefix}-source-connection"
-  brs_create_new_connection = var.brs_create_new_connection
-  region                    = var.region
-  connection_env_type       = "kIksVpc"
-  dsc_worker_pool_zones     = 1 # Single-zone cluster
+  # ---- BRS prerequisite inputs (from module.brs_instance) ----
+  # Use public endpoint so Terraform (CI/workstation) can reach the BRS API.
+  # DSC traffic routes privately via the source VPE Gateway created below.
+  brs_endpoint_type        = "public"
+  brs_service_type         = var.service_type
+  brs_tenant_id            = module.brs_instance.tenant_id
+  brs_connection_id        = module.brs_instance.connection_id
+  brs_registration_token   = module.brs_instance.registration_token
+  brs_instance_guid        = module.brs_instance.brs_instance_guid
+  brs_instance_crn         = module.brs_instance.brs_instance_crn
+  brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
+  brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
+  resolved_policy_ids      = module.brs_instance.resolved_policy_ids
+  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
 
-  # Backup policy - 240-minute backup schedule
-  policies = [{
-    name              = "${var.prefix}-continuous-backup"
-    create_new_policy = true
-    schedule = {
-      unit = "Minutes"
-      minute_schedule = {
-        frequency = 240 # Backup every 240 minutes
-      }
-    }
-    retention = {
-      unit     = "Days"
-      duration = 7
-    }
-  }]
-
-  # Protection group for source cluster
+  # ---- Protection group ----
   protection_groups = [{
     name        = "${var.prefix}-source-pg"
     policy_name = "${var.prefix}-continuous-backup"
-    description = "Backup source cluster workloads with continuous schedule"
+    description = "Backup source cluster workloads"
     priority    = "kHigh"
 
-    # Kubernetes-specific backup features
-    enable_indexing       = true  # Enable search/indexing of backed up data
-    leverage_csi_snapshot = true  # Use CSI snapshots for faster backups
-    non_snapshot_backup   = false # Use snapshot-based backups
-    volume_backup_failure = false # Don't fail entire backup if volume fails
+    enable_indexing = true
+    # CSI snapshot mode requires a VolumeSnapshotClass with driver=vpc.block.csi.ibm.io
+    # to be present in the cluster before the backup runs.  If the VolumeSnapshotClass
+    # is absent the snapshot stays Pending and BRS times out with kTimeout.
+    # The resource "kubernetes_manifest" "source_vpc_block_snapshot_class" below creates
+    # that class; both levers must be set to true together for CSI snapshots to work.
+    leverage_csi_snapshot = true
+    non_snapshot_backup   = false
+    volume_backup_failure = false
 
     objects = [{
-      name = local.source_namespace
-
-      # Backup configuration
-      backup_only_pvc             = false # Backup entire namespace, not just PVCs
-      fail_backup_on_hook_failure = false # Continue backup even if hooks fail
-
-      # No exclusions needed - deployment-based workload is safe to restore
-      exclude_params = null
-      include_params = null
+      name                        = local.source_namespace
+      backup_only_pvc             = false
+      fail_backup_on_hook_failure = false
+      exclude_params              = null
+      include_params              = null
     }]
   }]
 
-  # Recovery will be handled separately via scripts
   recovery_mode                    = var.recovery_mode
   target_cluster_id                = local.target_cluster_id
   target_cluster_resource_group_id = module.resource_group.resource_group_id
   recoveries                       = []
-
-  resource_tags = var.resource_tags
-  access_tags   = var.access_tags
-
-  depends_on = [
-    time_sleep.wait_clusters,
-    terraform_data.wait_for_source_workload # Wait for deployment to be ready before backup
-  ]
 }
 
 ##############################################################################
-# Target Cluster: Backup & Recovery with DSC (Reuses Same BRS Instance)
+# Target cluster — BRS backup & recovery module
+# Reuses the same BRS instance; uses the target connection from module.brs_target_connection.
 ##############################################################################
 
 module "target_backup_recovery" {
   source = "../.."
   providers = {
+    ibm        = ibm
     helm       = helm.target
     kubernetes = kubernetes.target
   }
 
+  # ---- Cluster ----
   cluster_id                   = local.target_cluster_id
   cluster_resource_group_id    = module.resource_group.resource_group_id
   cluster_config_endpoint_type = var.cluster_config_endpoint_type
-  add_dsc_rules_to_cluster_sg  = false
   kube_type                    = "kubernetes"
+  connection_env_type          = "kIksVpc"
   ibmcloud_api_key             = var.ibmcloud_api_key
+  dsc_storage_class            = "ibmc-vpc-block-metro-5iops-tier"
+  dsc_worker_pool_zones        = 1
   enable_auto_protect          = false
 
-  # Use the same BRS instance CRN from variable or source module output.
-  # Explicitly set create_new_brs_instance = false so Terraform knows at plan time
-  # not to provision a new BRS instance, even if source_backup_recovery.brs_instance_crn
-  # is only known after apply.
-  existing_brs_instance_crn = var.existing_brs_instance_crn != null ? var.existing_brs_instance_crn : module.source_backup_recovery.brs_instance_crn
-  create_new_brs_instance   = false
-  brs_endpoint_type         = "public"
-  brs_connection_name       = var.target_connection_name != null ? var.target_connection_name : "${var.prefix}-target-connection"
-  brs_create_new_connection = var.brs_create_new_connection
-  region                    = var.region
-  connection_env_type       = "kIksVpc"
-  dsc_worker_pool_zones     = 1 # Single-zone cluster
+  # ---- BRS prerequisite inputs (from module.brs_target_connection — same BRS instance, target connection) ----
+  brs_endpoint_type        = "public"
+  brs_service_type         = var.service_type
+  brs_tenant_id            = module.brs_target_connection.tenant_id
+  brs_connection_id        = module.brs_target_connection.connection_id
+  brs_registration_token   = module.brs_target_connection.registration_token
+  brs_instance_guid        = module.brs_instance.brs_instance_guid
+  brs_instance_crn         = module.brs_instance.brs_instance_crn
+  brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
+  brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
+  resolved_policy_ids      = module.brs_instance.resolved_policy_ids
+  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
 
-  # Target cluster: NO protection groups (recovery destination only)
-  # It will use policies from the source cluster's BRS instance
-  policies          = []
+  # Target cluster is a recovery destination only — no policies or protection groups
   protection_groups = []
-
-  # No recovery operations on target cluster
-  recoveries = []
-
-  resource_tags = var.resource_tags
-  access_tags   = var.access_tags
-
-  depends_on = [
-    time_sleep.wait_clusters
-  ]
+  recoveries        = []
 }
 
 ##############################################################################
-# Cross-Cluster Recovery (After Both Clusters Are Registered)
+# VPE Gateways — one per cluster VPC
+# Routes DSC↔BRS traffic over the IBM private backbone for both clusters.
 ##############################################################################
 
-# Wait for target cluster registration to complete
+locals {
+  source_vpe_name    = "${var.prefix}-source-vpe"
+  target_vpe_name    = "${var.prefix}-target-vpe"
+  source_vpe_subnets = { for s in local.source_vpc_subnets : s.zone => s }
+  target_vpe_subnets = { for s in local.target_vpc_subnets : s.zone => s }
+  brs_instance_crn   = module.brs_instance.brs_instance_crn
+}
+
+data "ibm_is_security_group" "source_kube_vpeg_sg" {
+  name = "kube-vpegw-${local.source_vpc_id}"
+
+  depends_on = [
+    ibm_container_vpc_cluster.source_cluster,
+  ]
+}
+
+data "ibm_is_security_group" "target_kube_vpeg_sg" {
+  name = "kube-vpegw-${local.target_vpc_id}"
+
+  depends_on = [
+    ibm_container_vpc_cluster.target_cluster,
+  ]
+}
+
+locals {
+  source_vpe_subnets_list = values(local.source_vpe_subnets)
+  target_vpe_subnets_list = values(local.target_vpe_subnets)
+}
+
+resource "ibm_is_subnet_reserved_ip" "source_vpe" {
+  count = length(local.source_vpe_subnets_list)
+
+  subnet      = local.source_vpe_subnets_list[count.index].id
+  name        = "${local.source_vpe_name}-${replace(local.source_vpe_subnets_list[count.index].zone, "${var.region}-", "")}"
+  auto_delete = false
+}
+
+resource "ibm_is_virtual_endpoint_gateway" "source_vpe" {
+  name            = local.source_vpe_name
+  vpc             = local.source_vpc_id
+  resource_group  = module.resource_group.resource_group_id
+  security_groups = [data.ibm_is_security_group.source_kube_vpeg_sg.id]
+
+  target {
+    crn           = local.brs_instance_crn
+    resource_type = "provider_cloud_service"
+  }
+
+  depends_on = [
+    module.source_backup_recovery,
+    ibm_is_subnet_reserved_ip.source_vpe,
+  ]
+}
+
+resource "ibm_is_virtual_endpoint_gateway_ip" "source_vpe" {
+  count = length(local.source_vpe_subnets_list)
+
+  gateway     = ibm_is_virtual_endpoint_gateway.source_vpe.id
+  reserved_ip = ibm_is_subnet_reserved_ip.source_vpe[count.index].reserved_ip
+}
+
+resource "ibm_is_subnet_reserved_ip" "target_vpe" {
+  count = length(local.target_vpe_subnets_list)
+
+  subnet      = local.target_vpe_subnets_list[count.index].id
+  name        = "${local.target_vpe_name}-${replace(local.target_vpe_subnets_list[count.index].zone, "${var.region}-", "")}"
+  auto_delete = false
+}
+
+resource "ibm_is_virtual_endpoint_gateway" "target_vpe" {
+  name            = local.target_vpe_name
+  vpc             = local.target_vpc_id
+  resource_group  = module.resource_group.resource_group_id
+  security_groups = [data.ibm_is_security_group.target_kube_vpeg_sg.id]
+
+  target {
+    crn           = local.brs_instance_crn
+    resource_type = "provider_cloud_service"
+  }
+
+  depends_on = [
+    module.source_backup_recovery,
+    module.target_backup_recovery,
+    ibm_is_subnet_reserved_ip.target_vpe,
+  ]
+}
+
+resource "ibm_is_virtual_endpoint_gateway_ip" "target_vpe" {
+  count = length(local.target_vpe_subnets_list)
+
+  gateway     = ibm_is_virtual_endpoint_gateway.target_vpe.id
+  reserved_ip = ibm_is_subnet_reserved_ip.target_vpe[count.index].reserved_ip
+}
+
+##############################################################################
+# Cross-cluster recovery (optional — enabled by var.enable_recovery)
+##############################################################################
+
+# Allow time for the target registration to propagate before polling backups
 resource "time_sleep" "wait_for_target_registration" {
   count = var.enable_recovery ? 1 : 0
 
-  depends_on = [
-    module.target_backup_recovery
-  ]
-
-  create_duration = "30s" # Allow time for target registration to propagate
+  depends_on      = [module.target_backup_recovery]
+  create_duration = "30s"
 }
 
-# Poll for backup completion before attempting recovery
-# This is separate from the main module's polling to avoid dependency issues
+# Poll for the first restorable backup run on the source protection group
 resource "terraform_data" "wait_for_source_backup" {
   count = var.enable_recovery ? 1 : 0
 
   depends_on = [
     module.source_backup_recovery,
-    time_sleep.wait_for_target_registration
+    time_sleep.wait_for_target_registration,
   ]
 
   input = {
-    url                   = "https://${module.source_backup_recovery.brs_instance_guid}.${var.region}.backup-recovery.cloud.ibm.com"
-    tenant                = module.source_backup_recovery.brs_tenant_id
+    url                   = "https://${module.brs_instance.brs_instance_guid}.${local.brs_region}.backup-recovery.cloud.ibm.com"
+    tenant                = module.brs_instance.tenant_id
     endpoint_type         = "public"
-    instance_id           = module.source_backup_recovery.brs_instance_guid
+    instance_id           = module.brs_instance.brs_instance_guid
     protection_group_id   = module.source_backup_recovery.protection_group_ids["${var.prefix}-source-pg"]
     api_key               = sensitive(var.ibmcloud_api_key)
     timeout_minutes       = 45
@@ -483,30 +806,22 @@ resource "terraform_data" "wait_for_source_backup" {
   }
 }
 
-# Read the snapshot ID from the file created by polling
 data "local_file" "snapshot_info" {
   count = var.enable_recovery ? 1 : 0
 
-  filename = "/tmp/backup_snapshot_${module.source_backup_recovery.brs_instance_guid}.json"
-
+  filename   = "/tmp/backup_snapshot_${module.brs_instance.brs_instance_guid}.json"
   depends_on = [terraform_data.wait_for_source_backup]
 }
 
-locals {
-  snapshot_data = var.enable_recovery ? jsondecode(data.local_file.snapshot_info[0].content) : null
-}
-
-# Cross-cluster recovery using BRS API directly
-# The Terraform provider doesn't yet support specifying target cluster for recovery
-# This uses the working script with correct API payload structure
+# Trigger the cross-cluster restore via the BRS API
 resource "terraform_data" "cross_cluster_recovery" {
   count = var.enable_recovery ? 1 : 0
 
   input = {
-    url              = "https://${module.source_backup_recovery.brs_instance_guid}.${var.region}.backup-recovery.cloud.ibm.com"
-    tenant           = module.source_backup_recovery.brs_tenant_id
+    url              = "https://${module.brs_instance.brs_instance_guid}.${local.brs_region}.backup-recovery.cloud.ibm.com"
+    tenant           = module.brs_instance.tenant_id
     endpoint_type    = "public"
-    instance_id      = module.source_backup_recovery.brs_instance_guid
+    instance_id      = module.brs_instance.brs_instance_guid
     source_pg_id     = split("::", module.source_backup_recovery.protection_group_ids["${var.prefix}-source-pg"])[1]
     target_source_id = split("::", module.target_backup_recovery.source_registration_id)[1]
     snapshot_id      = local.snapshot_data.snapshot_id
@@ -539,6 +854,6 @@ resource "terraform_data" "cross_cluster_recovery" {
   depends_on = [
     module.source_backup_recovery,
     module.target_backup_recovery,
-    terraform_data.wait_for_source_backup
+    terraform_data.wait_for_source_backup,
   ]
 }

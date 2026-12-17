@@ -4,7 +4,7 @@
 
 module "resource_group" {
   source                       = "terraform-ibm-modules/resource-group/ibm"
-  version                      = "1.6.0"
+  version                      = "1.6.1"
   resource_group_name          = var.resource_group == null ? "${var.prefix}-resource-group" : null
   existing_resource_group_name = var.resource_group
 }
@@ -22,7 +22,7 @@ resource "ibm_is_vpc" "vpc" {
 }
 
 resource "ibm_is_public_gateway" "gateway" {
-  count          = var.cluster_name_id == null && !var.classic_cluster ? 1 : 0
+  count          = var.cluster_name_id == null && !var.classic_cluster && !var.private_only ? 1 : 0
   name           = "${var.prefix}-gateway-1"
   vpc            = ibm_is_vpc.vpc[0].id
   resource_group = module.resource_group.resource_group_id
@@ -36,7 +36,19 @@ resource "ibm_is_subnet" "subnet_zone_1" {
   resource_group           = module.resource_group.resource_group_id
   zone                     = "${var.region}-1"
   total_ipv4_address_count = 256
-  public_gateway           = ibm_is_public_gateway.gateway[0].id
+  public_gateway           = !var.private_only ? ibm_is_public_gateway.gateway[0].id : null
+}
+
+########################################################################################################################
+# Wait for IAM to propagate subnet visibility before creating the cluster.
+# Without this, the container service sometimes rejects the token as not
+# authorised to view the subnet that was just created in the same apply.
+########################################################################################################################
+
+resource "time_sleep" "wait_for_subnet" {
+  count           = var.cluster_name_id == null && !var.classic_cluster ? 1 : 0
+  depends_on      = [ibm_is_subnet.subnet_zone_1]
+  create_duration = "30s"
 }
 
 ########################################################################################################################
@@ -75,20 +87,37 @@ locals {
     {
       subnet_prefix    = "default"
       pool_name        = "default" # ibm_container_vpc_cluster automatically names default pool "default" (See https://github.com/IBM-Cloud/terraform-provider-ibm/issues/2849)
-      machine_type     = "bx2.4x16"
+      machine_type     = "bxf.4x16"
       operating_system = "RHCOS"
       workers_per_zone = 2 # minimum of 2 is allowed when using single zone
     }
   ]
+
+  # VPC ID and subnet list for the BRS VPE Gateway.
+  # Only relevant for VPC clusters (classic clusters cannot use VPE).
+  # Supplied explicitly so plan-time values are known when the cluster is
+  # created in the same apply (worker-pool auto-discovery only works post-apply).
+  vpc_id = var.cluster_name_id == null && !var.classic_cluster ? ibm_is_vpc.vpc[0].id : null
+  vpc_subnets = var.cluster_name_id == null && !var.classic_cluster ? [
+    {
+      name = ibm_is_subnet.subnet_zone_1[0].name
+      id   = ibm_is_subnet.subnet_zone_1[0].id
+      zone = ibm_is_subnet.subnet_zone_1[0].zone
+    }
+  ] : []
+
+  brs_vpe_name    = var.brs_vpe_name != null ? var.brs_vpe_name : "${var.prefix}-brs-vpe"
+  brs_vpe_active  = var.create_source_cluster_brs_vpe_gateway && !var.classic_cluster
+  brs_vpe_subnets = { for s in local.vpc_subnets : s.zone => s }
 }
 
 module "ocp_base" {
   count                               = var.cluster_name_id == null && !var.classic_cluster ? 1 : 0
   source                              = "terraform-ibm-modules/base-ocp-vpc/ibm"
-  version                             = "3.87.1"
+  version                             = "4.1.5"
   resource_group_id                   = module.resource_group.resource_group_id
   region                              = var.region
-  tags                                = var.resource_tags
+  resource_tags                       = var.resource_tags
   cluster_name                        = "${var.prefix}-cluster"
   force_delete_storage                = true
   vpc_id                              = ibm_is_vpc.vpc[0].id
@@ -97,7 +126,14 @@ module "ocp_base" {
   worker_pools                        = local.worker_pools
   access_tags                         = var.access_tags
   ocp_entitlement                     = var.ocp_entitlement
-  disable_outbound_traffic_protection = true
+  disable_outbound_traffic_protection = !var.private_only
+  cluster_config_endpoint_type        = var.cluster_config_endpoint_type
+  addons = {
+    vpc-block-csi-driver = {
+      version = "5.2"
+    }
+  }
+  depends_on = [time_sleep.wait_for_subnet]
 }
 
 # Lookup the current default OpenShift version
@@ -159,9 +195,13 @@ data "ibm_container_cluster_config" "cluster_config" {
   endpoint_type     = var.cluster_config_endpoint_type != "default" ? var.cluster_config_endpoint_type : null
 }
 
-# Sleep to allow RBAC sync on cluster
+# Sleep to allow RBAC sync on cluster and wait for ocp_base (which manages the
+# vpc-block-csi-driver addon) to fully complete before the backup module starts.
 resource "time_sleep" "wait_operators" {
-  depends_on      = [data.ibm_container_cluster_config.cluster_config]
+  depends_on = [
+    data.ibm_container_cluster_config.cluster_config,
+    module.ocp_base,
+  ]
   create_duration = "60s"
 }
 
@@ -171,31 +211,37 @@ resource "time_sleep" "wait_operators" {
 ########################################################################################################################
 
 
-module "backup_recover_protect_ocp" {
-  source                       = "../.."
-  cluster_id                   = local.cluster_id
-  cluster_resource_group_id    = module.resource_group.resource_group_id
-  cluster_config_endpoint_type = var.cluster_config_endpoint_type
-  add_dsc_rules_to_cluster_sg  = false
-  kube_type                    = "openshift"
-  ibmcloud_api_key             = var.ibmcloud_api_key
-  # enable_auto_protect is set to false to avoid issues when running terraform pipelines. in production, this should be set to true.
-  enable_auto_protect = false
-  # --- B&R Instance ---
-  existing_brs_instance_crn = var.existing_brs_instance_crn
-  brs_endpoint_type         = "public"
-  brs_instance_name         = "${var.prefix}-brs-instance"
-  brs_connection_name       = "${var.prefix}-brs-connection-${var.classic_cluster ? "RoksClassic" : "RoksVpc"}"
-  brs_create_new_connection = true
-  region                    = var.region
+########################################################################################################################
+# BRS Instance (owned by this example)
+########################################################################################################################
+
+locals {
+  # When an existing BRS CRN is provided, derive its region from field [5] of the CRN
+  # (e.g. "crn:v1:bluemix:public:backup-recovery:au-syd:...") so the registry module's
+  # region/CRN validation always passes regardless of what var.region is set to.
+  brs_region = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? element(split(":", var.existing_brs_instance_crn), 5) : var.region
+}
+
+module "brs_instance" {
+  source  = "terraform-ibm-modules/backup-recovery/ibm"
+  version = "2.0.1"
+  providers = {
+    ibm = ibm
+  }
+
+  region                    = local.brs_region
+  resource_group_id         = module.resource_group.resource_group_id
+  ibmcloud_api_key          = var.ibmcloud_api_key
+  instance_name             = "${var.prefix}-brs-instance"
+  existing_brs_instance_crn = var.existing_brs_instance_crn != null && var.existing_brs_instance_crn != "" ? var.existing_brs_instance_crn : null
+  create_new_instance       = var.existing_brs_instance_crn == null
+  connection_name           = "${var.prefix}-brs-connection-${var.classic_cluster ? "RoksClassic" : "RoksVpc"}"
+  service_type              = var.service_type
+  create_new_connection     = true
+  resource_tags             = var.resource_tags
+  access_tags               = var.access_tags
+  endpoint_type             = var.brs_endpoint_type
   connection_env_type       = var.classic_cluster ? "kRoksClassic" : "kRoksVpc"
-  dsc_storage_class         = var.dsc_storage_class == null ? (var.classic_cluster ? "ibmc-block-silver" : "ibmc-vpc-block-metro-5iops-tier") : var.dsc_storage_class
-  dsc_worker_pool_zones     = 1 # Single-zone cluster
-  # --- Backup Policy ---
-  auto_protect_policy_name = "${var.prefix}-retention"
-  access_tags              = var.access_tags
-  resource_tags            = var.resource_tags
-  # Policies are now created in the BRS module
   policies = [
     {
       name              = "${var.prefix}-retention"
@@ -212,6 +258,125 @@ module "backup_recover_protect_ocp" {
       }
     }
   ]
-  # Disable automatic tag addition to prevent drift with ocp_base module
+}
+
+module "backup_recover_protect_ocp" {
+  source = "../.."
+  providers = {
+    ibm = ibm
+  }
+
+  # ---- Cluster ----
+  cluster_id                   = local.cluster_id
+  cluster_resource_group_id    = module.resource_group.resource_group_id
+  cluster_config_endpoint_type = var.cluster_config_endpoint_type
+  use_private_cluster_endpoint = var.private_only
+  kube_type                    = "openshift"
+  ibmcloud_api_key             = var.ibmcloud_api_key
+  # enable_auto_protect is set to false to avoid issues when running terraform pipelines; in production set to true.
+  enable_auto_protect = false
+  # Disable automatic tag addition to prevent drift with the ocp_base module
   add_cluster_tags = false
+
+  # ---- BRS prerequisite inputs (from module.brs_instance) ----
+  connection_env_type      = var.classic_cluster ? "kRoksClassic" : "kRoksVpc"
+  brs_endpoint_type        = var.brs_endpoint_type
+  brs_tenant_id            = module.brs_instance.tenant_id
+  brs_connection_id        = module.brs_instance.connection_id
+  brs_registration_token   = module.brs_instance.registration_token
+  brs_instance_guid        = module.brs_instance.brs_instance_guid
+  brs_instance_crn         = module.brs_instance.brs_instance_crn
+  brs_instance_public_url  = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.public"])
+  brs_instance_private_url = nonsensitive(module.brs_instance.brs_instance.extensions["endpoints.private"])
+  resolved_policy_ids      = module.brs_instance.resolved_policy_ids
+  brs_connector_metadata   = module.brs_instance.brs_connector_metadata
+  brs_service_type         = var.service_type
+
+  dsc_storage_class     = var.dsc_storage_class
+  dsc_worker_pool_zones = 1
+
+  # Use kNodePort service type to validate nodeport datamover communication
+  datamover_service_type = var.datamover_service_type
+
+  # ---- Backup Policy ----
+  auto_protect_policy_name = "${var.prefix}-retention"
+
+  # Protect the test workload namespace. Referencing the namespace resource (not
+  # the literal string) ensures it exists before BRS source discovery resolves
+  # the object name to an ID. policy_name must match a policy created by
+  # module.brs_instance above.
+  protection_groups = [
+    {
+      name        = "${var.prefix}-pg"
+      description = "Backup test workloads"
+      policy_name = "${var.prefix}-retention"
+      priority    = "kHigh"
+
+      enable_indexing       = true
+      leverage_csi_snapshot = true
+      non_snapshot_backup   = false
+      volume_backup_failure = false
+
+      objects = [
+        {
+          name                        = kubernetes_namespace_v1.brs_testing.metadata[0].name
+          backup_only_pvc             = false
+          fail_backup_on_hook_failure = false
+        }
+      ]
+    }
+  ]
+
+  depends_on = [kubernetes_stateful_set_v1.brs_testing]
+}
+
+##############################################################################
+# VPE Gateway — routes DSC↔BRS over IBM private backbone (VPC clusters only)
+##############################################################################
+
+data "ibm_is_security_group" "kube_vpeg_sg" {
+  count = local.brs_vpe_active ? 1 : 0
+  name  = "kube-vpegw-${local.vpc_id}"
+
+  depends_on = [
+    module.ocp_base,
+    data.ibm_container_vpc_cluster.vpc_cluster_data,
+  ]
+}
+
+locals {
+  brs_vpe_subnets_list = local.brs_vpe_active ? values(local.brs_vpe_subnets) : []
+}
+
+resource "ibm_is_subnet_reserved_ip" "brs_vpe" {
+  count = length(local.brs_vpe_subnets_list)
+
+  subnet      = local.brs_vpe_subnets_list[count.index].id
+  name        = "${local.brs_vpe_name}-${replace(local.brs_vpe_subnets_list[count.index].zone, "${var.region}-", "")}"
+  auto_delete = false
+}
+
+resource "ibm_is_virtual_endpoint_gateway" "brs_vpe" {
+  count           = local.brs_vpe_active ? 1 : 0
+  name            = local.brs_vpe_name
+  vpc             = local.vpc_id
+  resource_group  = module.resource_group.resource_group_id
+  security_groups = [data.ibm_is_security_group.kube_vpeg_sg[0].id]
+
+  target {
+    crn           = module.backup_recover_protect_ocp.brs_instance_crn
+    resource_type = "provider_cloud_service"
+  }
+
+  depends_on = [
+    module.backup_recover_protect_ocp,
+    ibm_is_subnet_reserved_ip.brs_vpe,
+  ]
+}
+
+resource "ibm_is_virtual_endpoint_gateway_ip" "brs_vpe" {
+  count = length(local.brs_vpe_subnets_list)
+
+  gateway     = ibm_is_virtual_endpoint_gateway.brs_vpe[0].id
+  reserved_ip = ibm_is_subnet_reserved_ip.brs_vpe[count.index].reserved_ip
 }

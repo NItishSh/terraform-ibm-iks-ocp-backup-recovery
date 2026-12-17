@@ -1,6 +1,104 @@
 #!/bin/bash
 # Common utility functions for BRS scripts
 
+# ---------------------------------------------------------------------------
+# BRS endpoint sanitising.
+#
+# The BRS instance endpoints (extensions.endpoints.public / .private) are bare
+# hostnames, e.g. <guid>.us-east.backup-recovery.cloud.ibm.com. Callers may
+# nonetheless pass a value that already carries "https://" and/or a "/v2" suffix,
+# which would otherwise yield "https://https://host/v2/v2" style URLs.
+# These helpers accept any of those forms and always return the same result.
+# ---------------------------------------------------------------------------
+
+# brs_endpoint_host ENDPOINT — print the bare hostname.
+# Strips any http(s):// scheme, then everything from the first "/" (path such as
+# "/v2" and any trailing slashes), plus surrounding whitespace.
+#   host                         -> host
+#   https://host                 -> host
+#   https://host/v2              -> host
+#   https://host/v2/             -> host
+#   https://https://host/v2      -> host
+brs_endpoint_host() {
+  local e="${1:-}"
+  e="${e#"${e%%[![:space:]]*}"}"   # trim leading whitespace
+  e="${e%"${e##*[![:space:]]}"}"   # trim trailing whitespace
+  # Loop: tolerate a scheme that was already doubled ("https://https://host").
+  while [[ "${e}" == http://* || "${e}" == https://* ]]; do
+    e="${e#http://}"
+    e="${e#https://}"
+  done
+  e="${e%%/*}"
+  echo "${e}"
+}
+
+# brs_endpoint_url ENDPOINT — print "https://<host>" (scheme once, no path).
+# Use for scripts that append their own "/v2/..." path.
+brs_endpoint_url() {
+  local host
+  host=$(brs_endpoint_host "${1:-}")
+  [[ -n "${host}" ]] || return 0
+  echo "https://${host}"
+}
+
+# brs_endpoint_service_url ENDPOINT — print "https://<host>/v2" (scheme and /v2
+# each exactly once). Use as the ibmcloud backup-recovery CLI service-url.
+brs_endpoint_service_url() {
+  local url
+  url=$(brs_endpoint_url "${1:-}")
+  [[ -n "${url}" ]] || return 0
+  echo "${url}/v2"
+}
+
+# ---------------------------------------------------------------------------
+# Verbose logging — all raw API responses are emitted to stderr when VERBOSE=1.
+# Defined here so it is available to all scripts that source common_utils.sh.
+# Individual scripts set VERBOSE="${VERBOSE:-0}" before sourcing this file,
+# or rely on the VERBOSE env var set by the caller (e.g. VERBOSE=1 terraform apply).
+# ---------------------------------------------------------------------------
+
+# vlog LABEL JSON — print label + pretty-printed JSON to stderr when verbose.
+# Safe to call even before VERBOSE is set (defaults to off).
+vlog() {
+  [[ "${VERBOSE:-0}" == "1" ]] || return 0
+  local label="$1"
+  local body="$2"
+  echo "[VERBOSE] ${label}:" >&2
+  echo "${body}" | jq '.' 2>/dev/null >&2 || echo "${body}" >&2
+}
+
+# retry_cmd MAX_ATTEMPTS SLEEP_SECS COMMAND...
+# Retries idempotent CLI commands on transient network/API timeouts.
+# Retries all non-zero exits (matching error strings is brittle across CLI versions).
+# Captures stdout and emits it only on success so failed attempts never leak partial output.
+retry_cmd() {
+  local max_attempts="$1"
+  local sleep_secs="$2"
+  shift 2
+  local cmd_label="$1${2:+ $2}"
+  if [ "${3:-}" != "" ] && [[ "${3}" != -* ]]; then
+    cmd_label="${cmd_label} $3"
+  fi
+  local attempt=1
+  local out
+  while true; do
+    if out=$("$@"); then
+      [ -z "${out}" ] || printf '%s\n' "${out}"
+      return 0
+    fi
+    # Surface stdout from failed attempts to stderr (e.g. ibmcloud CLI prints
+    # "FAILED" and the error reason to stdout) without leaking into callers' stdout.
+    [ -z "${out}" ] || printf '%s\n' "${out}" >&2
+    if [ "${attempt}" -ge "${max_attempts}" ]; then
+      echo "ERROR: Command '${cmd_label}' failed after ${attempt} attempts." >&2
+      return 1
+    fi
+    echo "WARN: Attempt ${attempt}/${max_attempts} failed; retrying in ${sleep_secs}s..." >&2
+    sleep "${sleep_secs}"
+    attempt=$((attempt + 1))
+  done
+}
+
 # Get IAM token from IBM Cloud.
 # Usage: get_iam_token API_KEY ENDPOINT_TYPE
 # Returns: IAM access token
@@ -27,11 +125,15 @@ get_iam_token() {
   fi
 
   local response
-  response=$(curl --retry 3 -s -X POST "https://${iam_endpoint}/identity/token" \
+  response=$(curl --connect-timeout 10 --max-time 30 --retry 3 --retry-delay 2 --retry-connrefused \
+    -s -X POST "https://${iam_endpoint}/identity/token" \
     --header 'Content-Type: application/x-www-form-urlencoded' \
     --header 'Accept: application/json' \
     --data-urlencode 'grant_type=urn:ibm:params:oauth:grant-type:apikey' \
-    --data-urlencode "apikey=${api_key}")  # pragma: allowlist secret
+    --data-urlencode "apikey=${api_key}") || {  # pragma: allowlist secret
+    echo "IAM Error: curl token exchange request failed." >&2
+    exit 1
+  }
 
   if echo "$response" | jq -e 'has("errorMessage")' > /dev/null; then
     echo "IAM Error: $(echo "$response" | jq -r '.errorMessage')" >&2
@@ -48,4 +150,23 @@ get_iam_token() {
   fi
 
   echo "$token"
+}
+
+# Derive the IBM Cloud API endpoint from a BRS instance endpoint URL.
+# Usage: get_ibmcloud_api_endpoint BRS_ENDPOINT_OR_URL
+# Returns: "test.cloud.ibm.com" when the BRS endpoint targets the test environment,
+#          "cloud.ibm.com" otherwise.
+#
+# Examples:
+#   32ea8bb2-fe6c-4712-b02c-25ddc33110b6.us-east.backup-recovery-tests.cloud.ibm.com
+#     → test.cloud.ibm.com   (hostname contains "test.cloud.ibm.com")
+#   32ea8bb2-fe6c-4712-b02c-25ddc33110b6.us-south.backup-recovery.cloud.ibm.com
+#     → cloud.ibm.com
+get_ibmcloud_api_endpoint() {
+  local brs_endpoint="$1"
+  if [[ "$brs_endpoint" == *"test.cloud.ibm.com"* ]]; then
+    echo "test.cloud.ibm.com"
+  else
+    echo "cloud.ibm.com"
+  fi
 }

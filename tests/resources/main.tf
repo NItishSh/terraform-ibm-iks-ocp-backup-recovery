@@ -4,7 +4,7 @@
 
 module "resource_group" {
   source  = "terraform-ibm-modules/resource-group/ibm"
-  version = "1.6.0"
+  version = "1.6.1"
   # if an existing resource group is not set (null) create a new one using prefix
   resource_group_name          = var.resource_group == null ? "${var.prefix}-resource-group" : null
   existing_resource_group_name = var.resource_group
@@ -43,6 +43,17 @@ resource "ibm_is_subnet" "subnet_zone_1" {
 }
 
 ########################################################################################################################
+# Wait for IAM to propagate subnet visibility before creating the cluster.
+# Without this, the container service sometimes rejects the token as not
+# authorised to view the subnet that was just created in the same apply.
+########################################################################################################################
+
+resource "time_sleep" "wait_for_subnet" {
+  depends_on      = [ibm_is_subnet.subnet_zone_1]
+  create_duration = "60s"
+}
+
+########################################################################################################################
 # OCP VPC cluster (single zone)
 ########################################################################################################################
 
@@ -61,7 +72,7 @@ locals {
     {
       subnet_prefix    = "default"
       pool_name        = "default" # ibm_container_vpc_cluster automatically names default pool "default" (See https://github.com/IBM-Cloud/terraform-provider-ibm/issues/2849)
-      machine_type     = "bx2.4x16"
+      machine_type     = "bxf.4x16"
       workers_per_zone = 2 # minimum of 2 is allowed when using single zone
       operating_system = "RHCOS"
     }
@@ -72,10 +83,10 @@ locals {
 
 module "ocp_base" {
   source               = "terraform-ibm-modules/base-ocp-vpc/ibm"
-  version              = "3.87.1"
+  version              = "4.1.5"
   resource_group_id    = module.resource_group.resource_group_id
   region               = var.region
-  tags                 = var.resource_tags
+  resource_tags        = var.resource_tags
   cluster_name         = local.cluster_name
   force_delete_storage = true
   vpc_id               = ibm_is_vpc.vpc.id
@@ -83,4 +94,10 @@ module "ocp_base" {
   vpc_subnets          = local.cluster_vpc_subnets
   worker_pools         = local.worker_pools
   access_tags          = []
+  addons = {
+    vpc-block-csi-driver = {
+      version = "5.2"
+    }
+  }
+  depends_on = [time_sleep.wait_for_subnet]
 }

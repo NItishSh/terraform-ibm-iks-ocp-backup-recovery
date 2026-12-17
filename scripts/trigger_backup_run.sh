@@ -27,6 +27,9 @@ if [ -z "${IBMCLOUD_API_KEY:-}" ]; then # pragma: allowlist secret
 fi
 
 URL=$1
+# Sanitise to "https://<host>" (scheme once, no path): this script appends its
+# own "/v2/..." paths, so a caller-supplied "/v2" suffix must not be doubled.
+URL=$(brs_endpoint_url "${URL}")
 TENANT=$2
 ENDPOINT_TYPE=$3
 # shellcheck disable=SC2034  # Accepted for signature parity with the other BRS scripts; not used here.
@@ -36,6 +39,13 @@ PROTECTION_GROUP_ID=$5
 # Extract numeric PG ID (after ::)
 # Format: clusterid/::8009179080677672:1753125047518:126734 -> 8009179080677672:1753125047518:126734
 API_PG_ID="${PROTECTION_GROUP_ID#*::}"
+
+# ---------------------------------------------------------------------------
+# Verbose logging — all raw API responses are emitted to stderr when VERBOSE=1.
+# Set VERBOSE=0 once the script is known-good to reduce Terraform output noise.
+# vlog is provided by common_utils.sh (sourced above).
+# ---------------------------------------------------------------------------
+VERBOSE="${VERBOSE:-1}"
 
 echo "=== trigger_backup_run.sh invoked at $(date) ===" >&2
 echo "Protection Group ID (API): ${API_PG_ID}" >&2
@@ -48,18 +58,28 @@ call_api() {
   local path=$2
   shift 2
 
+  # Only retry idempotent methods; retrying POST /runs after a server-side
+  # accept + response timeout could trigger a duplicate backup run.
+  local -a retry_args=()
+  if [[ "$method" != "POST" ]]; then
+    retry_args=(--retry 3 --retry-delay 2 --retry-connrefused)
+  fi
+
   local response
-  response=$(curl --retry 3 -s -w "\n%{http_code}" -X "$method" "${URL}${path}" \
+  response=$(curl --connect-timeout 10 --max-time 60 ${retry_args[@]+"${retry_args[@]}"} \
+    -s -w "\n%{http_code}" -X "$method" "${URL}${path}" \
     -H "Authorization: Bearer ${IAM_TOKEN}" \
     -H "X-IBM-Tenant-Id: ${TENANT}" \
     -H "Accept: application/json" \
     -H "Content-Type: application/json" \
-    "$@")
+    "$@") || response=$'\n000'
 
   local http_code
   http_code=$(echo "$response" | tail -n1)
   local body
   body=$(echo "$response" | sed '$d')
+
+  vlog "${method} ${path} → HTTP ${http_code}" "${body}"
 
   if [[ "$http_code" -lt 200 || "$http_code" -ge 300 ]]; then
     echo "API Error: HTTP $http_code from $method $path" >&2

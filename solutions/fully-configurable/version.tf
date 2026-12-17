@@ -4,20 +4,21 @@ terraform {
   # Lock DA into an exact provider version - renovate automation will keep it updated
   required_providers {
     ibm = {
-      source  = "IBM-Cloud/ibm"
-      version = "2.4.0"
+      source                = "IBM-Cloud/ibm"
+      version               = "2.10.0"
+      configuration_aliases = [ibm.source_cluster, ibm.target_cluster]
     }
     helm = {
       source  = "hashicorp/helm"
-      version = "3.1.1"
+      version = "3.3.0"
     }
     kubernetes = {
       source  = "hashicorp/kubernetes"
-      version = "3.1.0"
+      version = "3.5.0"
     }
     time = {
       source  = "hashicorp/time"
-      version = "0.13.1"
+      version = "0.14.2"
     }
   }
 }

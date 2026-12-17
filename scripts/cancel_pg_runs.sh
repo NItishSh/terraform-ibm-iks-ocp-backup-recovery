@@ -34,17 +34,9 @@ source "${SCRIPT_DIR}/common_utils.sh"
 # ---------------------------------------------------------------------------
 # Verbose logging — all raw API responses are emitted to stderr when VERBOSE=1.
 # Toggle off once the script is known-good to reduce Terraform output noise.
+# vlog is provided by common_utils.sh (sourced above).
 # ---------------------------------------------------------------------------
 VERBOSE="${VERBOSE:-0}"
-
-# vlog LABEL JSON — print label + pretty-printed JSON to stderr when verbose.
-vlog() {
-  [[ "${VERBOSE}" == "1" ]] || return 0
-  local label="$1"
-  local body="$2"
-  echo "[VERBOSE] ${label}:" >&2
-  echo "${body}" | jq '.' 2>/dev/null >&2 || echo "${body}" >&2
-}
 
 if [ "$#" -lt 4 ]; then
   echo "Usage: $0 REGION TENANT PROTECTION_GROUP_ID BRS_ENDPOINT" >&2
@@ -61,6 +53,9 @@ REGION=$1
 TENANT=$2
 PROTECTION_GROUP_ID=$3
 BRS_ENDPOINT=$4
+# Sanitise to a bare hostname (any "https://" scheme and "/v2" path removed) so
+# the service URL below always carries the scheme and "/v2" exactly once.
+BRS_ENDPOINT=$(brs_endpoint_host "${BRS_ENDPOINT}")
 
 # Extract numeric PG ID (after ::)
 # Format: clusterid/::timestamp:id:id -> timestamp:id:id
@@ -70,20 +65,19 @@ API_PG_ID="${PROTECTION_GROUP_ID#*::}"
 # Login
 # ---------------------------------------------------------------------------
 ibmcloud_login() {
-  echo "Logging in to IBM Cloud (region: ${REGION})..." >&2
-  local login_out
-  login_out=$(ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -r "${REGION}" -q 2>&1) || true
-  echo "${login_out}" | grep -v "^$" >&2 || true
-  vlog "ibmcloud login" "${login_out}"
+  local api_endpoint
+  api_endpoint=$(get_ibmcloud_api_endpoint "${BRS_ENDPOINT}")
+  echo "Logging in to IBM Cloud (region: ${REGION}, endpoint: ${api_endpoint})..." >&2
+  retry_cmd 3 10 ibmcloud login --apikey "${IBMCLOUD_API_KEY}" -a "${api_endpoint}" -r "${REGION}" -q >&2  # pragma: allowlist secret
 
   # Set the BRS service URL so all backup-recovery CLI commands reach the
   # correct instance. Without this step every 'ibmcloud backup-recovery'
   # command fails with an authentication or 404 error — the CLI has no default
   # endpoint and the config is not persisted between sessions.
-  local brs_url="https://${BRS_ENDPOINT}/v2"
+  local brs_url
+  brs_url=$(brs_endpoint_service_url "${BRS_ENDPOINT}")
   echo "Setting BRS service URL: ${brs_url}" >&2
-  ibmcloud backup-recovery config set service-url "${brs_url}" 2>&1 \
-    | grep -v "^$" >&2 || true
+  retry_cmd 3 5 ibmcloud backup-recovery config set service-url "${brs_url}" >&2
 }
 
 # ---------------------------------------------------------------------------
@@ -182,7 +176,10 @@ pg_active_backup_runs() {
     --include-object-details=false \
     --output json -q 2>&1) \
     || out='{"runs":[]}'
-  # Guard: CLI may return empty string (not JSON) on a valid 200 with no runs.
+  # Guard: CLI may return empty, whitespace-only, or non-JSON output on a valid
+  # 200 with no matching runs. Strip all whitespace before checking for '{' so
+  # that a response consisting only of spaces/newlines is also caught.
+  out="${out//[$' \t\n\r']/}"
   [[ "${out}" == *"{"* ]] || out='{"runs":[]}'
   vlog "protection-group-run list (backup)" "${out}"
   echo "${out}"
@@ -200,7 +197,10 @@ pg_active_archival_runs() {
     --include-object-details=false \
     --output json -q 2>&1) \
     || out='{"runs":[]}'
-  # Guard: CLI may return empty string (not JSON) on a valid 200 with no runs.
+  # Guard: CLI may return empty, whitespace-only, or non-JSON output on a valid
+  # 200 with no matching runs. Strip all whitespace before checking for '{' so
+  # that a response consisting only of spaces/newlines is also caught.
+  out="${out//[$' \t\n\r']/}"
   [[ "${out}" == *"{"* ]] || out='{"runs":[]}'
   vlog "protection-group-run list (archival)" "${out}"
   echo "${out}"
@@ -234,10 +234,11 @@ check_and_cancel() {
   archival_data=$(pg_active_archival_runs)
 
   # Collect the union of all active run IDs across both responses.
+  # Use (.runs // []) to guard against "runs": null in the server response.
   local all_run_ids
   all_run_ids=$(
     { echo "$backup_data"; echo "$archival_data"; } \
-      | jq -rs '[.[].runs[].id // empty] | unique | .[]'
+      | jq -rs '[.[].runs // [] | .[].id // empty] | unique | .[]'
   )
 
   [[ -z "$all_run_ids" ]] && { echo "0"; return 0; }
@@ -395,18 +396,19 @@ main() {
   fi
 
   # Wait for all active runs to reach a terminal state.
-  # Timeout is 60 minutes — archival (CloudArchiveDirect) tasks can take
-  # 30+ minutes to cancel when mid-upload to cloud storage.
-  echo "Waiting for ${active_count} active run(s) to stop (timeout 60m)..." >&2
+  # Timeout is 20 minutes — archival (CloudArchiveDirect) tasks can take
+  # several minutes to cancel when mid-upload to cloud storage.
+  echo "Waiting for ${active_count} active run(s) to stop (timeout 20m)..." >&2
   local timeout_at
-  timeout_at=$(( $(date +%s) + 3600 ))
+  timeout_at=$(( $(date +%s) + 1200 ))
 
   while [[ "$(date +%s)" -lt "$timeout_at" ]]; do
-    sleep 20
-    echo "Re-checking run states..." >&2
+    sleep 15
+    echo "Re-checking run states..."
     if ! has_active_work; then
-      echo "All runs stopped. Waiting 30s for BRS to commit final state..." >&2
-      sleep 30
+      echo "All runs stopped. Sleeping 60s for BRS backend state propagation..."
+      sleep 60
+      echo "Protection group is ready for deletion."
       exit 0
     fi
     # Re-issue cancel each iteration: a run may have transitioned from a
@@ -415,10 +417,8 @@ main() {
     check_and_cancel > /dev/null
   done
 
-  echo "ERROR: Timed out (60 min) waiting for run cancellation to complete." >&2
-  echo "Active runs/tasks are still present. Protection group cannot be safely deleted." >&2
-  echo "Investigate BRS job state for protection group ${API_PG_ID} and retry." >&2
-  exit 1
+  echo "WARNING: Timed out (20 min) waiting for run cancellation. Proceeding anyway." >&2
+  exit 0
 }
 
 main

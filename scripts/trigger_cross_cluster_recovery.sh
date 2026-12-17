@@ -18,6 +18,9 @@ if [ -z "${IBMCLOUD_API_KEY:-}" ]; then  # pragma: allowlist secret
 fi
 
 URL=$1
+# Sanitise to "https://<host>" (scheme once, no path): this script appends its
+# own "/v2/..." paths, so a caller-supplied "/v2" suffix must not be doubled.
+URL=$(brs_endpoint_url "${URL}")
 TENANT=$2
 ENDPOINT_TYPE=$3
 # shellcheck disable=SC2034  # Used in API URL construction
@@ -30,6 +33,13 @@ NAMESPACE_PREFIX=${9:-restored-}
 BINARIES_PATH=${10:-/tmp}
 
 export PATH="${PATH}:${BINARIES_PATH}"
+
+# ---------------------------------------------------------------------------
+# Verbose logging — all raw API responses are emitted to stderr when VERBOSE=1.
+# Set VERBOSE=0 once the script is known-good to reduce Terraform output noise.
+# vlog is provided by common_utils.sh (sourced above).
+# ---------------------------------------------------------------------------
+VERBOSE="${VERBOSE:-1}"
 
 echo "=== Cross-Cluster Recovery ===" >&2
 echo "Source PG ID: ${SOURCE_PG_ID}" >&2
@@ -77,15 +87,20 @@ PAYLOAD
 
 echo "Triggering recovery to target cluster..." >&2
 
-response=$(curl --retry 3 -s -w "\n%{http_code}" -X POST "${URL}/v2/data-protect/recoveries" \
+# Do not use curl --retry on POST /recoveries: if the server accepts the request
+# and the response times out, retrying would trigger a duplicate recovery job.
+response=$(curl --connect-timeout 10 --max-time 60 \
+  -s -w "\n%{http_code}" -X POST "${URL}/v2/data-protect/recoveries" \
   -H "Authorization: Bearer ${IAM_TOKEN}" \
   -H "X-IBM-Tenant-Id: ${TENANT}" \
   -H "Accept: application/json" \
   -H "Content-Type: application/json" \
-  -d "${RECOVERY_PAYLOAD}")
+  -d "${RECOVERY_PAYLOAD}") || response=$'\n000'
 
 http_code=$(echo "$response" | tail -n1)
 body=$(echo "$response" | sed '$d')
+
+vlog "POST /v2/data-protect/recoveries → HTTP ${http_code}" "${body}"
 
 if [[ "$http_code" -lt 200 || "$http_code" -ge 300 ]]; then
   echo "Recovery API Error: HTTP $http_code" >&2

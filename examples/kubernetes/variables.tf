@@ -69,6 +69,23 @@ variable "classic_cluster" {
   default     = false
 }
 
+variable "private_only" {
+  type        = bool
+  description = "When true, provision a private-only VPC (no public gateway on the subnet, and outbound traffic protection enabled) so worker nodes have no route to the public internet."
+  default     = false
+
+  validation {
+    condition     = !var.private_only || (!var.classic_cluster && var.cluster_name_id == null)
+    error_message = "`private_only = true` is only supported when provisioning a new VPC cluster (`classic_cluster = false` and `cluster_name_id = null`)."
+  }
+}
+
+variable "kube_version" {
+  type        = string
+  description = "Version of the Kubernetes cluster to provision (only applies to VPC clusters)."
+  default     = null
+}
+
 variable "datacenter" {
   type        = string
   description = "The classic infrastructure datacenter where the cluster is created. Only used if classic_cluster is true."
@@ -83,5 +100,45 @@ variable "cluster_config_endpoint_type" {
   validation {
     condition     = contains(["default", "private", "vpe", "link"], var.cluster_config_endpoint_type)
     error_message = "`cluster_config_endpoint_type` must be 'default', 'private', 'vpe', or 'link'."
+  }
+}
+
+##############################################################################
+# VPE Gateway configuration (VPC clusters only)
+##############################################################################
+
+variable "create_source_cluster_brs_vpe_gateway" {
+  description = "Set to true to create a Virtual Private Endpoint Gateway (VPEG) in the cluster VPC, routing DSC→BRS traffic over the IBM private backbone. Only effective for VPC clusters — ignored when classic_cluster is true."
+  type        = bool
+  default     = true
+}
+
+variable "brs_vpe_name" {
+  description = "Override the name of the BRS VPE Gateway. If null, the name is auto-generated from the BRS connection name."
+  type        = string
+  default     = null
+}
+
+variable "brs_endpoint_type" {
+  description = "Endpoint type used by Terraform and scripts to reach the BRS API: 'public' or 'private'. Set to 'public' (default) so that CI/workstation machines can reach the BRS API directly. DSC pods always communicate with BRS over the VPE Gateway regardless of this setting."
+  type        = string
+  default     = "public"
+
+  validation {
+    condition     = contains(["public", "private"], var.brs_endpoint_type)
+    error_message = "`brs_endpoint_type` must be 'public' or 'private'."
+  }
+}
+
+
+variable "service_type" {
+  description = "The IBM Cloud service name for the Backup and Recovery instance. Use the default `backup-recovery` for production. Set to `backup-recovery-tests` to provision or connect against the test-environment service."
+  type        = string
+  default     = "backup-recovery"
+  nullable    = false
+
+  validation {
+    condition     = contains(["backup-recovery", "backup-recovery-tests"], var.service_type)
+    error_message = "`service_type` must be 'backup-recovery' or 'backup-recovery-tests'."
   }
 }
